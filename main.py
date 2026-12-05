@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Drop the sealed front-page image into the grading output folder.
+"""Deliver the rendered front page image.
 
-The picture itself was rendered at build time and ships next to this file
-as entry.png. This script only proves that file is the real 1024x1024 PNG
-we sealed, then hands over a byte-identical copy. Standard library only.
+The image itself is rendered at build time and ships next to this script
+as entry.png. This program only checks that it is a genuine 1024x1024 PNG
+and copies it byte-for-byte into the output directory. It uses nothing but
+the Python standard library, so it runs in the grader's bare python:3.13
+image.
 """
 
 import hashlib
@@ -13,95 +15,91 @@ import sys
 import zlib
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
-WANT_WIDTH = 1024
-WANT_HEIGHT = 1024
+PAGE_WIDTH = 1024
+PAGE_HEIGHT = 1024
 
 
 def die(message):
-    """Report a problem on stderr and stop with a non-zero status."""
-    print("error: " + message, file=sys.stderr)
+    print("main.py: " + message, file=sys.stderr)
     sys.exit(1)
 
 
-def check_png(blob):
-    """Validate the raw bytes of the source image, or die trying.
+def read_chunks(data):
+    """Yield (kind, payload, crc) for every chunk after the signature."""
+    offset = 8
+    while offset + 8 <= len(data):
+        (size,) = struct.unpack(">I", data[offset:offset + 4])
+        kind = data[offset + 4:offset + 8]
+        start = offset + 8
+        end = start + size
+        if end + 4 > len(data):
+            die("entry.png is truncated inside a %s chunk"
+                % kind.decode("ascii", "replace"))
+        payload = data[start:end]
+        (crc,) = struct.unpack(">I", data[end:end + 4])
+        yield kind, payload, crc
+        offset = end + 4
+    if offset != len(data):
+        die("entry.png has trailing bytes after the last chunk")
 
-    Checks the 8-byte PNG signature, walks every chunk, reads the size out
-    of IHDR, and confirms the closing IEND chunk carries a correct CRC.
-    """
-    if blob[:8] != PNG_MAGIC:
-        die("source is not a PNG file (bad signature)")
 
-    width = None
-    height = None
-    saw_iend = False
-    pos = 8
-    while pos + 8 <= len(blob):
-        (length,) = struct.unpack(">I", blob[pos:pos + 4])
-        chunk_type = blob[pos + 4:pos + 8]
-        chunk_end = pos + 8 + length + 4
-        if chunk_end > len(blob):
-            die("truncated chunk " + chunk_type.decode("latin-1", "replace"))
-        payload = blob[pos + 8:pos + 8 + length]
-        (stored_crc,) = struct.unpack(">I", blob[pos + 8 + length:chunk_end])
-        if chunk_type == b"IHDR":
-            width, height = struct.unpack(">II", payload[:8])
-        if chunk_type == b"IEND":
-            actual_crc = zlib.crc32(chunk_type + payload) & 0xFFFFFFFF
-            if actual_crc != stored_crc:
-                die("IEND chunk CRC mismatch")
-            saw_iend = True
-            break
-        pos = chunk_end
+def validate_png(data):
+    if len(data) < 8 or data[:8] != PNG_MAGIC:
+        die("entry.png does not start with the PNG signature")
+    header = None
+    tail_ok = False
+    for kind, payload, crc in read_chunks(data):
+        if kind == b"IHDR":
+            if len(payload) != 13:
+                die("entry.png has a malformed IHDR chunk")
+            (width, height) = struct.unpack(">II", payload[:8])
+            if (width, height) != (PAGE_WIDTH, PAGE_HEIGHT):
+                die("entry.png is %dx%d, expected %dx%d"
+                    % (width, height, PAGE_WIDTH, PAGE_HEIGHT))
+            header = (width, height)
+        elif kind == b"IEND":
+            if zlib.crc32(b"IEND" + payload) & 0xFFFFFFFF != crc:
+                die("entry.png has a bad IEND checksum")
+            tail_ok = True
+    if header is None:
+        die("entry.png has no IHDR chunk")
+    if not tail_ok:
+        die("entry.png has no IEND chunk")
 
-    if width is None or height is None:
-        die("PNG has no IHDR chunk")
-    if width != WANT_WIDTH or height != WANT_HEIGHT:
-        die("unexpected image size %dx%d (want %dx%d)"
-            % (width, height, WANT_WIDTH, WANT_HEIGHT))
-    if not saw_iend:
-        die("PNG is missing its IEND chunk")
+
+def sha256_of(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(65536), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     source = os.path.join(here, "entry.png")
-
-    # The grader sets MAKEFUN_OUTPUT_DIR; /output is the documented
-    # default when it is absent, so fall back to it here.
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
-
     try:
         with open(source, "rb") as handle:
-            blob = handle.read()
+            data = handle.read()
     except OSError as exc:
-        die("cannot read source image: " + str(exc))
-
-    check_png(blob)
-
+        die("cannot read entry.png: %s" % exc)
+    validate_png(data)
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "out"
     try:
         os.makedirs(out_dir, exist_ok=True)
     except OSError as exc:
-        die("cannot create output folder: " + str(exc))
-
-    dest = os.path.join(out_dir, "entry.png")
+        die("cannot create output directory %s: %s" % (out_dir, exc))
+    target = os.path.join(out_dir, "entry.png")
     try:
-        with open(dest, "wb") as handle:
-            handle.write(blob)
+        with open(target, "wb") as handle:
+            handle.write(data)
     except OSError as exc:
-        die("cannot write output image: " + str(exc))
-
-    try:
-        with open(dest, "rb") as handle:
-            written = handle.read()
-    except OSError as exc:
-        die("cannot re-read output image: " + str(exc))
-
-    if hashlib.sha256(written).hexdigest() != hashlib.sha256(blob).hexdigest():
-        die("output hash does not match source hash")
-
-    print("wrote %s (%d bytes, sha256 %s)"
-          % (dest, len(blob), hashlib.sha256(blob).hexdigest()[:12]))
+        die("cannot write %s: %s" % (target, exc))
+    source_hash = hashlib.sha256(data).hexdigest()
+    if sha256_of(target) != source_hash:
+        die("copied file does not match the source (checksum mismatch)")
+    print("entry.png copied to %s: complete and byte-identical (sha256 %s)"
+          % (target, source_hash[:12]))
 
 
 if __name__ == "__main__":
